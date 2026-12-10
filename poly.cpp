@@ -1,10 +1,10 @@
 #include "poly.h"
 
 #include <algorithm>
-#include <future>
+#include <functional>
 #include <iostream>
-#include <iterator>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -15,31 +15,12 @@ constexpr size_t pairs_per_worker = 250000;
 constexpr size_t max_workers = 8;
 constexpr size_t max_dense_width = 524288;
 
-template <typename MultiplyChunk, typename MergeChunk>
-auto multiply_in_chunks(size_t term_count, size_t worker_count,
-                        MultiplyChunk multiply_chunk, MergeChunk merge_chunk)
+struct PartialProduct
 {
-    using PartialProduct = decltype(multiply_chunk(0, term_count));
-    std::vector<std::future<PartialProduct>> pending;
-    pending.reserve(worker_count - 1);
-
-    const size_t chunk_size = term_count / worker_count;
-    const size_t extras = term_count % worker_count;
-    size_t begin = 0;
-    for (size_t worker = 0; worker + 1 < worker_count; ++worker)
-    {
-        const size_t end = begin + chunk_size + (worker < extras);
-        pending.push_back(std::async(std::launch::async, multiply_chunk, begin, end));
-        begin = end;
-    }
-
-    auto result = multiply_chunk(begin, term_count);
-    for (auto &partial : pending)
-    {
-        merge_chunk(result, partial.get());
-    }
-    return result;
-}
+    std::vector<std::int64_t> dense;
+    std::unordered_map<power, std::int64_t> sparse;
+    bool allocation_failed = false;
+};
 }
 
 polynomial::polynomial() = default;
@@ -84,37 +65,10 @@ void polynomial::print() const
 
 polynomial polynomial::operator+(const polynomial &other) const
 {
-    polynomial sum;
-    auto left = terms.begin();
-    auto right = other.terms.begin();
-    while (left != terms.end() && right != other.terms.end())
+    polynomial sum = *this;
+    for (const auto &[exponent, coefficient] : other.terms)
     {
-        if (left->first > right->first)
-        {
-            sum.terms.emplace_hint(sum.terms.end(), *left++);
-        }
-        else if (right->first > left->first)
-        {
-            sum.terms.emplace_hint(sum.terms.end(), *right++);
-        }
-        else
-        {
-            const auto coefficient = left->second + right->second;
-            if (coefficient != 0)
-            {
-                sum.terms.emplace_hint(sum.terms.end(), left->first, coefficient);
-            }
-            ++left;
-            ++right;
-        }
-    }
-    for (; left != terms.end(); ++left)
-    {
-        sum.terms.emplace_hint(sum.terms.end(), *left);
-    }
-    for (; right != other.terms.end(); ++right)
-    {
-        sum.terms.emplace_hint(sum.terms.end(), *right);
+        sum.add_term(exponent, coefficient);
     }
     return sum;
 }
@@ -147,16 +101,15 @@ polynomial polynomial::operator*(const polynomial &other) const
         const auto &[shift, scale] = *inner_terms.begin();
         for (const auto &[exponent, coefficient] : outer_terms)
         {
-            product.terms.emplace_hint(product.terms.end(), exponent + shift, coefficient * scale);
+            product.terms[exponent + shift] = coefficient * scale;
         }
         return product;
     }
 
-    const double pair_count = static_cast<double>(outer_terms.size()) * inner_terms.size();
     static const size_t available_workers = std::max(1u, std::thread::hardware_concurrency());
-    const size_t worker_limit = std::min({available_workers, max_workers, outer_terms.size()});
-    const size_t worker_count = static_cast<size_t>(
-        std::clamp(pair_count / pairs_per_worker, 1.0, static_cast<double>(worker_limit)));
+    const size_t pair_rows_per_worker = 1 + (pairs_per_worker - 1) / inner_terms.size();
+    size_t worker_count = std::max(size_t{1}, outer_terms.size() / pair_rows_per_worker);
+    worker_count = std::min(worker_count, std::min(available_workers, max_workers));
 
     using Term = std::pair<power, std::int64_t>;
     const std::vector<Term> outer(outer_terms.begin(), outer_terms.end());
@@ -164,78 +117,132 @@ polynomial polynomial::operator*(const polynomial &other) const
 
     const power outer_max = outer.front().first;
     const power inner_max = inner.front().first;
+    const power first_power = outer.back().first + inner.back().first;
+    size_t dense_width = 0;
     if (outer_max <= std::numeric_limits<power>::max() - inner_max)
     {
-        const power first_power = outer.back().first + inner.back().first;
         const power span = outer_max + inner_max - first_power;
-        if (span < max_dense_width && span < pair_count &&
-            span / 8 < outer.size() + inner.size())
+        if (span < max_dense_width && span / 8 < outer.size() + inner.size() &&
+            span / outer.size() < inner.size())
         {
-            const size_t width = span + 1;
-            const auto multiply_chunk = [&](size_t begin, size_t end)
+            dense_width = span + 1;
+        }
+    }
+
+    std::vector<PartialProduct> partials(worker_count);
+    if (dense_width != 0)
+    {
+        for (auto &partial : partials)
+        {
+            partial.dense.resize(dense_width);
+        }
+    }
+
+    const auto multiply_range = [&outer, &inner, first_power, dense_width](
+        size_t begin, size_t end, PartialProduct &partial)
+    {
+        if (dense_width != 0)
+        {
+            for (size_t i = begin; i < end; ++i)
             {
-                std::vector<std::int64_t> partial(width);
+                const auto &[left_power, left_coeff] = outer[i];
+                for (const auto &[right_power, right_coeff] : inner)
+                {
+                    partial.dense[left_power + right_power - first_power] += left_coeff * right_coeff;
+                }
+            }
+        }
+        else
+        {
+            try
+            {
                 for (size_t i = begin; i < end; ++i)
                 {
                     const auto &[left_power, left_coeff] = outer[i];
                     for (const auto &[right_power, right_coeff] : inner)
                     {
-                        partial[left_power + right_power - first_power] += left_coeff * right_coeff;
+                        partial.sparse[left_power + right_power] += left_coeff * right_coeff;
                     }
                 }
-                return partial;
-            };
-            const auto merge_chunk = [](auto &result, const auto &partial)
-            {
-                for (size_t i = 0; i < result.size(); ++i)
-                {
-                    result[i] += partial[i];
-                }
-            };
-
-            const auto coefficients = multiply_in_chunks(outer.size(), worker_count,
-                                                         multiply_chunk, merge_chunk);
-            for (size_t i = width; i > 0; --i)
-            {
-                const auto coefficient = coefficients[i - 1];
-                if (coefficient != 0)
-                {
-                    product.terms.emplace_hint(product.terms.end(), first_power + (i - 1), coefficient);
-                }
             }
-            return product;
+            catch (const std::bad_alloc &)
+            {
+                partial.allocation_failed = true;
+            }
+        }
+    };
+
+    std::vector<std::thread> workers;
+    workers.reserve(worker_count - 1);
+    const size_t chunk_size = outer.size() / worker_count;
+    const size_t extra_terms = outer.size() % worker_count;
+    const size_t first_end = chunk_size + (extra_terms != 0);
+    size_t begin = first_end;
+    try
+    {
+        for (size_t i = 1; i < worker_count; ++i)
+        {
+            const size_t end = begin + chunk_size + (i < extra_terms);
+            workers.push_back(std::thread(multiply_range, begin, end, std::ref(partials[i])));
+            begin = end;
         }
     }
-
-    const auto multiply_chunk = [&](size_t begin, size_t end)
+    catch (...)
     {
-        std::unordered_map<power, std::int64_t> partial;
-        for (size_t i = begin; i < end; ++i)
+        for (auto &worker : workers)
         {
-            const auto &[left_power, left_coeff] = outer[i];
-            for (const auto &[right_power, right_coeff] : inner)
+            worker.join();
+        }
+        throw;
+    }
+
+    multiply_range(0, first_end, partials.front());
+    for (auto &worker : workers)
+    {
+        worker.join();
+    }
+
+    if (dense_width != 0)
+    {
+        auto &coefficients = partials.front().dense;
+        for (size_t i = 1; i < partials.size(); ++i)
+        {
+            for (size_t j = 0; j < dense_width; ++j)
             {
-                partial[left_power + right_power] += left_coeff * right_coeff;
+                coefficients[j] += partials[i].dense[j];
             }
         }
-        return partial;
-    };
-    const auto merge_chunk = [](auto &result, auto partial)
-    {
-        result.merge(partial);
-        for (const auto &[exponent, coefficient] : partial)
+        for (size_t i = dense_width; i > 0; --i)
         {
-            result[exponent] += coefficient;
+            if (coefficients[i - 1] != 0)
+            {
+                product.terms[first_power + (i - 1)] = coefficients[i - 1];
+            }
         }
-    };
-
-    const auto coefficients = multiply_in_chunks(outer.size(), worker_count,
-                                                 multiply_chunk, merge_chunk);
-    for (const auto &[exponent, coefficient] : coefficients)
+    }
+    else
     {
-        if (coefficient != 0)
+        for (const auto &partial : partials)
         {
-            product.terms.emplace(exponent, coefficient);
+            if (partial.allocation_failed)
+            {
+                throw std::bad_alloc();
+            }
+        }
+        auto &coefficients = partials.front().sparse;
+        for (size_t i = 1; i < partials.size(); ++i)
+        {
+            for (const auto &[exponent, coefficient] : partials[i].sparse)
+            {
+                coefficients[exponent] += coefficient;
+            }
+        }
+        for (const auto &[exponent, coefficient] : coefficients)
+        {
+            if (coefficient != 0)
+            {
+                product.terms[exponent] = coefficient;
+            }
         }
     }
     return product;
@@ -283,7 +290,8 @@ polynomial polynomial::operator%(const polynomial &divisor) const
     }
 
     polynomial remainder = *this;
-    const auto tail = std::next(divisor.terms.begin());
+    auto tail = divisor.terms.begin();
+    ++tail;
     while (!remainder.terms.empty() && remainder.terms.begin()->first >= divisor_power)
     {
         const auto [leading_power, leading_coeff] = *remainder.terms.begin();
